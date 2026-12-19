@@ -53,16 +53,19 @@ pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     Ok(Arc::new(WaylandDesktop::new()?))
 }
 
-pub fn connect_remote() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
+pub fn connect_remote(escape: bool) -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     if CaptureTool::detect() != CaptureTool::Portal {
         return Err(unavailable());
     }
+    let session = portal::Session::open(true)?;
+    let sensor = activity::Monitor::open()?;
+    if escape {
+        session.bind_escape(sensor.sender.clone())?;
+    }
     Ok(Arc::new(WaylandDesktop {
         core: Arc::default(),
-        capture: Arc::new(Mutex::new(CaptureSession::Portal(portal::Session::open(
-            true,
-        )?))),
-        activity: Some(Arc::new(activity::Monitor::open()?)),
+        capture: Arc::new(Mutex::new(CaptureSession::Portal(session))),
+        activity: Some(Arc::new(sensor)),
     }))
 }
 /// Which capture mechanism this desktop session uses.
@@ -2851,6 +2854,64 @@ mod portal {
         worker: Option<std::thread::JoinHandle<()>>,
     }
 
+    const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+    async fn shortcut() -> Result<(Connection, OwnedObjectPath, MessageStream), DesktopError> {
+        let bus = Connection::session().await.map_err(failed)?;
+        bus.call_method(
+            Some(SERVICE),
+            ROOT,
+            Some("org.freedesktop.host.portal.Registry"),
+            "Register",
+            &("io.github.hailn0472.DeskDive", Properties::new()),
+        )
+        .await
+        .map_err(failed)?;
+        let mut responses = signals(&bus, "org.freedesktop.portal.Request", "Response")
+            .await
+            .map_err(failed)?;
+        let events = signals(&bus, SHORTCUTS, "Activated")
+            .await
+            .map_err(failed)?;
+        let options = HashMap::from([(
+            "session_handle_token",
+            Variant::from(format!("pause_{}", uuid::Uuid::new_v4().simple())),
+        )]);
+        let mut created =
+            request(&bus, SHORTCUTS, &mut responses, "CreateSession", &options).await?;
+        let path = OwnedObjectPath::try_from(
+            String::try_from(
+                created
+                    .remove("session_handle")
+                    .ok_or_else(|| failed("no shortcut session"))?,
+            )
+            .map_err(failed)?,
+        )
+        .map_err(failed)?;
+        let options = HashMap::from([
+            ("description", Variant::from("Pause DeskDive")),
+            ("preferred_trigger", Variant::from("Escape")),
+        ]);
+        let mut reply = request(
+            &bus,
+            SHORTCUTS,
+            &mut responses,
+            "BindShortcuts",
+            &(&path, vec![("pause", options)], "", Properties::new()),
+        )
+        .await?;
+        let shortcuts: Vec<(String, Properties)> = reply
+            .remove("shortcuts")
+            .ok_or_else(|| failed("no shortcut"))?
+            .try_into()
+            .map_err(failed)?;
+        if !shortcuts
+            .iter()
+            .any(|(name, props)| name == "pause" && props.contains_key("trigger_description"))
+        {
+            return Err(failed("pause shortcut not assigned"));
+        }
+        Ok((bus, path, events))
+    }
     pub(super) enum Event {
         Move(i32, i32),
         Button(i32, bool),
@@ -2858,6 +2919,54 @@ mod portal {
         Key(i32, bool),
     }
     impl Session {
+        pub(super) fn bind_escape(
+            &self,
+            mut sender: futures::channel::mpsc::Sender<Result<InputEvent, DesktopError>>,
+        ) -> Result<(), DesktopError> {
+            let (_, _, rt) = self.source.remote.as_ref().ok_or_else(super::unavailable)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let (_bus, path, mut events) = match shortcut().await {
+                    Ok(result) => result,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                if tx.send(Ok(())).is_err() {
+                    return;
+                }
+                while let Some(Ok(signal)) = events.next().await {
+                    let Ok((session, name, _, _)) =
+                        signal
+                            .body()
+                            .deserialize::<(OwnedObjectPath, String, u64, Properties)>()
+                    else {
+                        continue;
+                    };
+                    if session == path && name == "pause" {
+                        use futures::SinkExt;
+                        if sender
+                            .send(Ok(InputEvent {
+                                source: InputSource::PauseShortcut,
+                                at: tokio::time::Instant::now(),
+                                server_time_ms: None,
+                                kind: InputKind::Key {
+                                    key: "Escape".into(),
+                                    pressed: true,
+                                },
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                let _ = sender.try_send(Err(failed("lost GNOME shortcut")));
+            });
+            rx.recv_timeout(Duration::from_secs(60)).map_err(failed)?
+        }
         pub(super) fn controlled(&self) -> bool {
             self.source.remote.is_some()
         }

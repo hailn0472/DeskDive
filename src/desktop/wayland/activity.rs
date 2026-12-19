@@ -9,6 +9,7 @@ type Events = channel::Receiver<Result<InputEvent, DesktopError>>;
 pub(super) struct Monitor {
     beat: Arc<Mutex<Option<Instant>>>,
     events: Mutex<Option<Events>>,
+    pub(super) sender: channel::Sender<Result<InputEvent, DesktopError>>,
 }
 
 fn error(reason: impl std::fmt::Display) -> DesktopError {
@@ -30,6 +31,7 @@ impl Monitor {
         let beat = Arc::new(Mutex::new(Some(Instant::now())));
         let health = beat.clone();
         let (mut tx, rx) = channel::channel(256);
+        let sender = tx.clone();
         std::thread::Builder::new()
             .name("deskdive-activity".into())
             .spawn(move || {
@@ -59,11 +61,13 @@ impl Monitor {
                 }
                 *health.lock().unwrap() = None;
                 let _ = tx.try_send(Err(error("connection lost")));
+                tx.close_channel();
             })
             .map_err(error)?;
         Ok(Self {
             beat,
             events: Mutex::new(Some(rx)),
+            sender,
         })
     }
     pub(super) fn healthy(&self) -> bool {

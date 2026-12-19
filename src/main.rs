@@ -675,17 +675,16 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
     use std::io::IsTerminal;
 
     #[cfg(feature = "wayland")]
-    if matches!(
-        command,
-        Command::Mcp {
-            portal_input: true,
-            ..
-        }
-    ) {
+    if let Command::Mcp {
+        portal_input: true,
+        gnome_escape,
+        ..
+    } = command
+    {
         if !needs_wayland(&session::resolve()) {
             return Err("--portal-input requires --session wayland".into());
         }
-        return Ok(desktop::wayland::connect_remote()?);
+        return Ok(desktop::wayland::connect_remote(*gnome_escape)?);
     }
     // These can run without a display, for conversation and tool discovery.
     let optional_display = matches!(
@@ -1229,6 +1228,8 @@ mod tests {
             print_config: false,
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             portal_input: false,
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            gnome_escape: false,
             headless: false,
         };
         let run = Command::Run {

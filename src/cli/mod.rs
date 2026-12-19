@@ -172,6 +172,10 @@ pub enum Command {
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         #[arg(long)]
         portal_input: bool,
+        /// Ask GNOME to reserve Escape as a session-wide pause shortcut.
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        #[arg(long, requires = "portal_input")]
+        gnome_escape: bool,
         /// Hide the HUD while keeping desktop tools available on a connected display.
         #[arg(long)]
         headless: bool,

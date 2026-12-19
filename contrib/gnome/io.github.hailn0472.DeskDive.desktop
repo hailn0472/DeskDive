@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=DeskDive
+Exec=deskdive mcp --session wayland --headless --portal-input
+NoDisplay=true
+Terminal=false

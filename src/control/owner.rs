@@ -671,6 +671,12 @@ impl Owner {
     }
 
     async fn input(&mut self, event: InputEvent) {
+        if event.source == InputSource::PauseShortcut {
+            if !matches!(self.status.state, Paused | Terminated) {
+                let _ = self.interrupt(Paused).await;
+            }
+            return;
+        }
         if event.source == InputSource::Synthetic {
             return;
         }

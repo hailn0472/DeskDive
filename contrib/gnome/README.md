@@ -13,3 +13,19 @@ sudo systemctl disable --now deskdive-activity.socket
 sudo rm /etc/systemd/system/deskdive-activity.socket /etc/systemd/system/deskdive-activity@.service /usr/local/libexec/deskdive-activity.py
 sudo systemctl daemon-reload
 ```
+
+## Optional GNOME pause shortcut
+
+For an additional way to pause when evdev misses an Escape event, add
+`--gnome-escape` to the MCP command. Install the supplied hidden desktop entry
+in `~/.local/share/applications/` with the same file name, and approve the
+“Pause DeskDive” shortcut in GNOME. The GlobalShortcuts portal requests Escape.
+It can take precedence over Escape in other apps during a session. It does
+not register a keyboard watcher or inspect other keys.
+
+The shortcut can only pause DeskDive. It cannot confirm an action, establish
+physical input provenance or resume a paused session. It may receive synthetic
+Escape presses too. To release the shortcut, stop the MCP process. Omit the flag
+on restart to disable it. If the sensor misses physical input, do not rely on
+automatic mouse or keyboard takeover. Use the pause shortcut or end GNOME
+sharing. Verify typed text when using an input method such as Bamboo.

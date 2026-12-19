@@ -287,6 +287,8 @@ pub enum Primitive {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputSource {
+    /// Pause only. This cannot authenticate a local user.
+    PauseShortcut,
     Physical,
     Synthetic,
 }
