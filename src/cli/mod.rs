@@ -168,6 +168,10 @@ pub enum Command {
         /// Print an OpenCode stdio server configuration and exit.
         #[arg(long)]
         print_config: bool,
+        /// Request GNOME RemoteDesktop permission with native Wayland capture.
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        #[arg(long)]
+        portal_input: bool,
         /// Hide the HUD while keeping desktop tools available on a connected display.
         #[arg(long)]
         headless: bool,

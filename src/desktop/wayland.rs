@@ -1,9 +1,10 @@
-//! Optional, capture-only Wayland path. Compositors differ in how they expose
+//! Optional, portal-capable Wayland path. Compositors differ in how they expose
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
 //! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME uses a
 //! session-scoped ScreenCast portal stream, also available as a KDE fallback.
 //! No global input capabilities are assumed in a Wayland session.
 
+mod activity;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsFd;
@@ -30,6 +31,7 @@ struct WaylandMonitor {
 
 #[derive(Clone)]
 pub struct WaylandDesktop {
+    activity: Option<Arc<activity::Monitor>>,
     core: Arc<DesktopCore>,
     capture: Arc<Mutex<CaptureSession>>,
 }
@@ -51,6 +53,18 @@ pub fn connect() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     Ok(Arc::new(WaylandDesktop::new()?))
 }
 
+pub fn connect_remote() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
+    if CaptureTool::detect() != CaptureTool::Portal {
+        return Err(unavailable());
+    }
+    Ok(Arc::new(WaylandDesktop {
+        core: Arc::default(),
+        capture: Arc::new(Mutex::new(CaptureSession::Portal(portal::Session::open(
+            true,
+        )?))),
+        activity: Some(Arc::new(activity::Monitor::open()?)),
+    }))
+}
 /// Which capture mechanism this desktop session uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureTool {
@@ -1314,6 +1328,20 @@ pub fn has_layer_shell() -> Option<bool> {
 }
 
 impl WaylandDesktop {
+    fn send_input(&self, event: portal::Event) -> Result<(), DesktopError> {
+        if !matches!(
+            event,
+            portal::Event::Key(_, false) | portal::Event::Button(_, false)
+        ) && !self.activity.as_ref().is_some_and(|m| m.healthy())
+        {
+            return Err(unavailable());
+        }
+        match &mut *self.capture.lock().unwrap() {
+            CaptureSession::Portal(session) => session.send(event),
+            _ => Err(unavailable()),
+        }
+    }
+
     /// Only warn in diagnostics. A genuinely black screen is a valid frame.
     pub fn blank_capture_diagnostic(frame: &RgbaImage) -> Option<&'static str> {
         frame.pixels().all(|p| p[0] | p[1] | p[2] == 0).then_some(
@@ -1324,10 +1352,11 @@ impl WaylandDesktop {
     pub fn new() -> Result<Self, DesktopError> {
         let session = match CaptureTool::detect() {
             CaptureTool::KWin => Self::new_kwin()?,
-            CaptureTool::Portal => CaptureSession::Portal(portal::Session::open()?),
+            CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(false)?),
             _ => Self::new_grim()?,
         };
         Ok(Self {
+            activity: None,
             core: Arc::default(),
             capture: Arc::new(Mutex::new(session)),
         })
@@ -1383,7 +1412,7 @@ impl WaylandDesktop {
     ) -> Result<CaptureSession, DesktopError> {
         // Once the user is asked to choose a source, never silently capture
         // the whole desktop on denial, cancellation or a broken stream.
-        match portal::Session::open() {
+        match portal::Session::open(false) {
             Ok(session) => return Ok(CaptureSession::Portal(session)),
             Err(DesktopError::Unavailable(reason)) => {
                 tracing::warn!(
@@ -1472,29 +1501,51 @@ impl Driver for WaylandDesktop {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        self.send_input(portal::Event::Move(x, y))
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        let code = match button {
+            MouseButton::Left => 272,
+            MouseButton::Right => 273,
+            MouseButton::Middle => 274,
+        };
+        self.send_input(portal::Event::Button(code, pressed))
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        self.send_input(portal::Event::Scroll(-delta.signum()))
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        let sym = super::x11::keyboard::symbol(key)
+            .ok_or_else(|| DesktopError::InvalidInput("unknown key".into()))?;
+        self.send_input(portal::Event::Key(sym as i32, pressed))
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        for ch in text.chars() {
+            let sym = super::x11::keyboard::char_symbol(ch) as i32;
+            self.send_input(portal::Event::Key(sym, true))?;
+            self.send_input(portal::Event::Key(sym, false))?;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        Ok(())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
+        if let Some(sensor) = &self.activity {
+            return sensor.events();
+        }
         Box::pin(futures::stream::pending())
     }
     fn caps(&self) -> Capabilities {
+        let live = self.activity.as_ref().is_some_and(|m| m.healthy());
         Capabilities {
             capture: true,
+            input_injection: live
+                && matches!(&*self.capture.lock().unwrap(),CaptureSession::Portal(s) if s.controlled()),
+            physical_input_monitoring: live,
+            intervention: live.then_some(InterventionCapability {
+                source: InterventionSource::EvdevActivity,
+                relinquishment_bound: Duration::from_millis(300),
+            }),
             ..Capabilities::default()
         }
     }
@@ -1517,6 +1568,7 @@ mod tests {
             height: 1,
         };
         WaylandDesktop {
+            activity: None,
             core: Arc::default(),
             capture: Arc::new(Mutex::new(CaptureSession::Single {
                 tool: CaptureTool::Grim,
@@ -2325,6 +2377,7 @@ mod portal {
 
     const SERVICE: &str = "org.freedesktop.portal.Desktop";
     const ROOT: &str = "/org/freedesktop/portal/desktop";
+    const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
     const CAST: &str = "org.freedesktop.portal.ScreenCast";
     const SESSION: &str = "org.freedesktop.portal.Session";
     const FRAME_WAIT: Duration = Duration::from_secs(5);
@@ -2357,12 +2410,13 @@ mod portal {
     // is queued. Match its actual request object and the method reply's sender.
     async fn request(
         bus: &Connection,
+        interface: &str,
         responses: &mut MessageStream,
         method: &str,
         body: &(impl Serialize + zbus::DynamicType),
     ) -> Result<Properties, DesktopError> {
         let reply = bus
-            .call_method(Some(SERVICE), ROOT, Some(CAST), method, body)
+            .call_method(Some(SERVICE), ROOT, Some(interface), method, body)
             .await
             .map_err(|e| {
                 if method == "CreateSession" {
@@ -2390,6 +2444,8 @@ mod portal {
     }
 
     struct Source {
+        node: u32,
+        remote: Option<(Connection, OwnedObjectPath, tokio::runtime::Handle)>,
         target: String,
         id: String,
         position: Option<(i32, i32)>,
@@ -2431,6 +2487,8 @@ mod portal {
                     .map_err(failed)
             };
             Ok(Self {
+                node,
+                remote: None,
                 target: serial
                     .map(|s| format!("target-object={s}"))
                     .unwrap_or_else(|| format!("path={node}")),
@@ -2506,7 +2564,7 @@ mod portal {
         remote: OwnedFd,
     }
 
-    async fn authorize() -> Result<Grant, DesktopError> {
+    async fn authorize(control: bool) -> Result<Grant, DesktopError> {
         let bus = Connection::session().await.map_err(unavailable)?;
         let mut responses = signals(&bus, "org.freedesktop.portal.Request", "Response")
             .await
@@ -2516,22 +2574,60 @@ mod portal {
             .map_err(unavailable)?;
         let token = || Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()));
         let options = HashMap::from([("handle_token", token()), ("session_handle_token", token())]);
-        let mut created = request(&bus, &mut responses, "CreateSession", &options).await?;
+        let interface = if control { REMOTE } else { CAST };
+        let mut created =
+            request(&bus, interface, &mut responses, "CreateSession", &options).await?;
         // The portal returns a string here, but subsequent calls require 'o'.
         let value = created
             .remove("session_handle")
             .ok_or_else(|| failed("missing session handle"))?;
         let path =
             OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
+        if control {
+            let devices =
+                HashMap::from([("handle_token", token()), ("types", Variant::from(3u32))]);
+            request(
+                &bus,
+                REMOTE,
+                &mut responses,
+                "SelectDevices",
+                &(&path, devices),
+            )
+            .await?;
+        }
         let options = HashMap::from([
             ("handle_token", token()),
             ("types", Variant::from(1u32)),
             ("multiple", Variant::from(false)),
         ]);
-        request(&bus, &mut responses, "SelectSources", &(&path, options)).await?;
+        request(
+            &bus,
+            CAST,
+            &mut responses,
+            "SelectSources",
+            &(&path, options),
+        )
+        .await?;
         let options = HashMap::from([("handle_token", token())]);
-        let result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
-        let source = Source::from_reply(result)?;
+        let mut result = request(
+            &bus,
+            interface,
+            &mut responses,
+            "Start",
+            &(&path, "", options),
+        )
+        .await?;
+        let mut source = Source::from_reply(result.clone())?;
+        if control {
+            let mask = result
+                .remove("devices")
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            if mask & 3 != 3 {
+                return Err(unavailable("pointer and keyboard permission required"));
+            }
+            source.remote = Some((bus.clone(), path.clone(), tokio::runtime::Handle::current()));
+        }
         let reply = bus
             .call_method(
                 Some(SERVICE),
@@ -2667,6 +2763,7 @@ mod portal {
     async fn run(
         latest: &Latest,
         stop: &CancellationToken,
+        control: bool,
         ready: &mpsc::SyncSender<Result<Source, DesktopError>>,
     ) -> Result<(), DesktopError> {
         let Grant {
@@ -2675,7 +2772,7 @@ mod portal {
             mut closed,
             source,
             remote,
-        } = tokio::time::timeout(CaptureTool::Portal.timeout(), authorize())
+        } = tokio::time::timeout(CaptureTool::Portal.timeout(), authorize(control))
             .await
             .map_err(|_| failed("timed out waiting for screen sharing permission"))??;
         // Command duplicates the CLOEXEC remote onto the child's stdin. This
@@ -2754,8 +2851,90 @@ mod portal {
         worker: Option<std::thread::JoinHandle<()>>,
     }
 
+    pub(super) enum Event {
+        Move(i32, i32),
+        Button(i32, bool),
+        Scroll(i32),
+        Key(i32, bool),
+    }
     impl Session {
-        pub(super) fn open() -> Result<Self, DesktopError> {
+        pub(super) fn controlled(&self) -> bool {
+            self.source.remote.is_some()
+        }
+        pub(super) fn send(&mut self, event: Event) -> Result<(), DesktopError> {
+            let bounds = self.monitor()?.bounds;
+            let node = self.source.node;
+            let size = self.source.size;
+            let (bus, path, rt) = self.source.remote.as_ref().ok_or_else(super::unavailable)?;
+            let (bus, path) = (bus.clone(), path.clone());
+            let (tx, rx) = mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let options = Properties::new();
+                let perform = async {
+                    let reply = match event {
+                        Event::Move(x, y) => {
+                            if !bounds.contains(x, y) {
+                                return Err(failed("outside shared monitor"));
+                            }
+                            let (w, h) = size
+                                .filter(|(w, h)| *w > 0 && *h > 0)
+                                .ok_or_else(|| failed("missing logical monitor size"))?;
+                            let x =
+                                f64::from(x - bounds.x) * f64::from(w) / f64::from(bounds.width);
+                            let y =
+                                f64::from(y - bounds.y) * f64::from(h) / f64::from(bounds.height);
+                            bus.call_method(
+                                Some(SERVICE),
+                                ROOT,
+                                Some(REMOTE),
+                                "NotifyPointerMotionAbsolute",
+                                &(path, options, node, x, y),
+                            )
+                            .await
+                        }
+                        Event::Button(code, down) => {
+                            bus.call_method(
+                                Some(SERVICE),
+                                ROOT,
+                                Some(REMOTE),
+                                "NotifyPointerButton",
+                                &(path, options, code, u32::from(down)),
+                            )
+                            .await
+                        }
+                        Event::Scroll(delta) => {
+                            bus.call_method(
+                                Some(SERVICE),
+                                ROOT,
+                                Some(REMOTE),
+                                "NotifyPointerAxisDiscrete",
+                                &(path, options, 0u32, delta),
+                            )
+                            .await
+                        }
+                        Event::Key(sym, down) => {
+                            bus.call_method(
+                                Some(SERVICE),
+                                ROOT,
+                                Some(REMOTE),
+                                "NotifyKeyboardKeysym",
+                                &(path, options, sym, u32::from(down)),
+                            )
+                            .await
+                        }
+                    };
+                    reply.map(|_| ()).map_err(failed)
+                };
+                let _ = tx.send(
+                    tokio::time::timeout(Duration::from_secs(1), perform)
+                        .await
+                        .map_err(failed)
+                        .and_then(|r| r),
+                );
+            });
+            rx.recv_timeout(Duration::from_secs(2)).map_err(failed)?
+        }
+        pub(super) fn open(control: bool) -> Result<Self, DesktopError> {
             // Detect missing runtime plugins before asking the user to share.
             let probe = output_within(
                 std::process::Command::new("gst-inspect-1.0").arg("pipewiresrc"),
@@ -2775,8 +2954,8 @@ mod portal {
             let worker = std::thread::Builder::new()
                 .name("deskdive-screencast".into())
                 .spawn(move || {
-                    let result =
-                        capture_runtime().and_then(|rt| rt.block_on(run(&shared, &cancel, &ready)));
+                    let result = capture_runtime()
+                        .and_then(|rt| rt.block_on(run(&shared, &cancel, control, &ready)));
                     if let Err(error) = result {
                         let _ = ready.try_send(Err(error));
                     }

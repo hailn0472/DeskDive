@@ -1,0 +1,13 @@
+[Unit]
+Description=DeskDive local takeover sensor
+
+[Socket]
+ListenStream=/run/deskdive-activity.sock
+SocketMode=0600
+SocketUser=@UID@
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

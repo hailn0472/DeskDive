@@ -50,6 +50,7 @@ fn needs_appkit(cli: &Cli) -> bool {
         Some(Command::Mcp {
             print_config,
             headless,
+            ..
         }) => !print_config && !headless,
         Some(Command::Run { headless, .. }) => !headless,
         Some(Command::Doctor { .. })
@@ -673,6 +674,19 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
     use deskdive::session::{self, Outcome};
     use std::io::IsTerminal;
 
+    #[cfg(feature = "wayland")]
+    if matches!(
+        command,
+        Command::Mcp {
+            portal_input: true,
+            ..
+        }
+    ) {
+        if !needs_wayland(&session::resolve()) {
+            return Err("--portal-input requires --session wayland".into());
+        }
+        return Ok(desktop::wayland::connect_remote()?);
+    }
     // These can run without a display, for conversation and tool discovery.
     let optional_display = matches!(
         command,
@@ -1079,6 +1093,7 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
     if let Some(Command::Mcp {
         print_config: true,
         headless,
+        ..
     }) = cli.command
     {
         #[cfg(target_os = "linux")]
@@ -1212,6 +1227,8 @@ mod tests {
     fn mcp_never_asks_even_on_a_terminal_but_interactive_commands_do() {
         let mcp = Command::Mcp {
             print_config: false,
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            portal_input: false,
             headless: false,
         };
         let run = Command::Run {

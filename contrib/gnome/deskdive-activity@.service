@@ -1,0 +1,25 @@
+[Unit]
+Description=DeskDive physical activity sensor
+
+[Service]
+DynamicUser=yes
+User=deskdive-sensor
+SupplementaryGroups=input
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/deskdive-activity.py
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0
